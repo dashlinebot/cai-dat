@@ -14,6 +14,7 @@
 #                                (hoặc router mã hoá bằng khoá của máy cũ): thêm --router <bản router .tar.gz.age> --khoa-router <khoa.txt>
 #                                Bản cài thứ hai (vd Web) từ bản sao lưu của chính nó: --them <tên> --kenh <kênh> --khoi-phuc … --khoa …
 #             --phien-ban X.Y.Z  cài đúng bản này (mặc định: bản mới nhất)
+#             --tri-nho co|khong bật / tắt trí nhớ dài hạn (~1,5 GB RAM); không có thì hỏi ở terminal, khuyên theo RAM của máy
 #  Hỏi DUY NHẤT (ẩn chữ, từ bàn phím): token đọc mã (GitHub fine-grained, Contents: Read) + token đọc image (classic,
 #  read:packages). Cất /etc/jeistu/*-token (root 0600). Mọi lựa chọn khác (model, lịch, cách cập nhật…) ở trang thiết lập.
 #  Chạy lại = làm tiếp (mỗi chặng tự biết đã xong chưa; trạng thái /var/lib/jeistu/trang-thai.json). Nhật ký /var/log/jeistu-cai.log.
@@ -54,7 +55,7 @@ ghim() {   # ghim <tệp> <sha256 ghim> <tên>
 }
 
 # ---------- tham số ----------
-local CHECK=0 KENH="" THEM="" KHOI_PHUC="" PB="" KP_KHOA="" KP_ROUTER="" KP_KHOA_ROUTER="" KP_BK=""
+local CHECK=0 KENH="" THEM="" KHOI_PHUC="" PB="" KP_KHOA="" KP_ROUTER="" KP_KHOA_ROUTER="" KP_BK="" TRI_NHO=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) CHECK=1; shift ;;
@@ -65,6 +66,7 @@ while [ $# -gt 0 ]; do
     --router) KP_ROUTER="${2:?}"; shift 2 ;;
     --khoa-router) KP_KHOA_ROUTER="${2:?}"; shift 2 ;;
     --phien-ban) PB="${2:?}"; shift 2 ;;
+    --tri-nho) TRI_NHO="${2:?--tri-nho co|khong}"; case "$TRI_NHO" in co|khong) ;; *) echo "--tri-nho chỉ nhận co / khong" >&2; return 2 ;; esac; shift 2 ;;
     -h|--help) sed -n '2,/^# =\{20,\}$/p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
     *) echo "tham số lạ: $1 (xem --help)" >&2; return 2 ;;
   esac
@@ -247,15 +249,61 @@ nen_may() {
     useradd --create-home --shell /usr/sbin/nologin --comment "Jeistu bot" "$SVC_USER"
     xanh "tạo tài khoản dịch vụ $SVC_USER (không sudo, không đăng nhập được)"
   fi
-  # Hôm nay dashboard còn dùng Docker trực tiếp (trí nhớ, sao lưu) → nhóm docker; GĐ4 thay bằng trợ lý máy.
-  id -nG "$SVC_USER" | tr ' ' '\n' | grep -x docker >/dev/null || usermod -aG docker "$SVC_USER"
-  # Nhóm của socket trợ lý máy: thêm TRƯỚC linger — phiên systemd của user bot khởi động lúc bật linger và chỉ mang các nhóm có
-  # lúc đó (thêm sau thì dashboard không mở được socket cho tới khi user@ khởi động lại).
   getent group jeistu-tro-ly >/dev/null || groupadd --system jeistu-tro-ly
-  id -nG "$SVC_USER" | tr ' ' '\n' | grep -x jeistu-tro-ly >/dev/null || usermod -aG jeistu-tro-ly "$SVC_USER"
+  nhom_bot "$SVC_USER"
   drop_in_home "$SVC_USER"
   loginctl enable-linger "$SVC_USER"
   case "$(timedatectl show -p Timezone --value 2>/dev/null)" in Etc/UTC|UTC) timedatectl set-timezone Asia/Ho_Chi_Minh 2>/dev/null && xanh "múi giờ Asia/Ho_Chi_Minh" ;; esac
+}
+
+# G144 B8: trí nhớ dài hạn (OpenViking + model nhúng, khoảng 1,5 GB RAM) do CHỦ chọn, kèm khuyến nghị theo RAM đo được (dưới 6 GB:
+# khuyên tắt — cùng ngưỡng với cảnh báo của install.sh). Trước G144: cảnh báo "nên ENABLE_OPENVIKING=0" nhưng vẫn cài 1 (gmktec 4 GB).
+# Thứ tự: --tri-nho co|khong → hỏi ở terminal (Enter = theo khuyến nghị) → không có terminal (chạy với </dev/null): theo khuyến nghị và
+# NÓI RÕ đã chọn gì + đổi ở đâu. In câu ra stderr (stdout của hàm là giá trị 1 / 0). Bản cài đang có (chạy lại): giữ lựa chọn đã ghi.
+ram_gb() { awk '/^MemTotal:/ {printf "%d", $2 / 1048576 + 0.5}' "${JEISTU_MEMINFO:-/proc/meminfo}" 2>/dev/null || echo 0; }
+chon_tri_nho() {
+  local gb khuyen tl="" conf_cu="$ETC/install-${THEM:-chinh}.conf"
+  if [ -z "$TRI_NHO" ] && [ -r "$conf_cu" ] && grep -q '^ENABLE_OPENVIKING=[01]$' "$conf_cu"; then
+    sed -n 's/^ENABLE_OPENVIKING=\([01]\)$/\1/p' "$conf_cu" | tail -n 1; return 0
+  fi
+  gb="$(ram_gb)"
+  if [ "${gb:-0}" -gt 0 ] && [ "$gb" -lt 6 ]; then khuyen=khong; else khuyen=co; fi
+  case "$TRI_NHO" in
+    co|khong) tl="$TRI_NHO" ;;
+    *) if [ "${JEISTU_KHONG_HOI:-0}" != 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ] && { : < /dev/tty; } 2>/dev/null; then
+         local hoi
+         read -r -p "Bật trí nhớ dài hạn (bot tự rút điều đáng nhớ; tốn khoảng 1,5 GB RAM)? Máy có ${gb} GB, khuyên: $([ "$khuyen" = co ] && echo BẬT || echo TẮT). [c = bật / k = tắt, Enter = theo khuyên]: " hoi < /dev/tty 2>/dev/tty || hoi=""
+         case "$hoi" in c|C|co|có) tl=co ;; k|K|khong|không) tl=khong ;; *) tl="$khuyen" ;; esac
+       else
+         tl="$khuyen"
+         echo "  [i] Không có terminal để hỏi: trí nhớ dài hạn $([ "$tl" = co ] && echo BẬT || echo TẮT) theo khuyến nghị (máy ${gb} GB RAM). Đổi: chạy lại với --tri-nho co|khong, hoặc dashboard › Trí nhớ." >&2
+       fi ;;
+  esac
+  if [ "$tl" = co ] && [ "$khuyen" = khong ]; then
+    echo "  [!] Trí nhớ dài hạn BẬT theo lựa chọn của chủ dù máy chỉ ${gb} GB RAM: nên chạy một tài khoản." >&2
+  fi
+  [ "$tl" = co ] && echo 1 || echo 0
+}
+
+# nhom_bot <user>: nhóm docker (dashboard còn dùng Docker trực tiếp: trí nhớ, sao lưu) + jeistu-tro-ly (socket trợ lý máy). Phiên systemd
+# của user (user@<uid>) chỉ mang các nhóm có LÚC NÓ KHỞI ĐỘNG: thêm nhóm khi tài khoản đã có và user@ đang chạy (linger bật sẵn từ bot
+# cũ / có phiên đăng nhập) thì dashboard không mở được socket ("Chưa nối được trợ lý máy") tới khi user@ khởi động lại (G144 B1, gmktec
+# 21/11). Vì vậy: vừa thêm nhóm mà user@ đang chạy → khởi động lại user@ (dịch vụ của user bot chạy lại vài giây; Docker không đụng).
+nhom_bot() {
+  local u="$1" moi="" g uid
+  for g in docker jeistu-tro-ly; do
+    id -nG "$u" | tr ' ' '\n' | grep -x "$g" >/dev/null && continue
+    usermod -aG "$g" "$u"
+    moi="${moi:+$moi, }$g"
+  done
+  [ -n "$moi" ] || return 0
+  uid="$(id -u "$u")"
+  if systemctl is-active --quiet "user@$uid.service"; then
+    systemctl restart "user@$uid.service" || vang "chưa khởi động lại được phiên dịch vụ của $u: chạy  sudo systemctl restart user@$uid.service"
+    xanh "thêm $u vào nhóm $moi; khởi động lại phiên dịch vụ của $u để nhận nhóm mới (dashboard nối được trợ lý máy)"
+  else
+    xanh "thêm $u vào nhóm $moi"
+  fi
 }
 
 # ============================================================================================================
@@ -440,6 +488,7 @@ cai_bot() {
   uh="$(getent passwd "$SVC_USER" | cut -d: -f6)"
   ip="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
   conf="$ETC/install-${THEM:-chinh}.conf"
+  local ov; ov="$(chon_tri_nho)"   # G144 B8: TRƯỚC khi ghi đè tệp câu trả lời (chạy lại giữ lựa chọn đã ghi trong đó)
   umask 077
   {
     echo "INSTALL_USER=$SVC_USER"
@@ -449,7 +498,7 @@ cai_bot() {
     # lựa chọn đã ghi trong sổ bản cài, máy cũ chưa ghi = mở mạng nội bộ như trước (install.sh chỉ ghi .env khi chưa có).
     echo "DASHBOARD_LAN=$lan"
     echo "ENABLE_UFW=0"
-    echo "ENABLE_OPENVIKING=1"
+    echo "ENABLE_OPENVIKING=$ov"
     echo "UPDATE_TOKEN_FILE=$uh/.config/jeistu/github-token"
     # Add-on qua HTTPS + token đọc mã (scripts/addon-lib.js: dạng owner/tên bị coi là SSH và đòi deploy key).
     [ -z "${ADDON_DIR:-}" ] || { echo "ADDON_REPO=$REPO_ADDON"; echo "ADDON_TOKEN_FILE=$uh/.config/jeistu/github-token"; }
@@ -476,7 +525,10 @@ cai_bot() {
     [ ! -f "$ROOT_ADDON/deploy/ubuntu/studio-system.sh" ] || JEISTU_NGUOI_BOT="$SVC_USER" bash "$ROOT_ADDON/deploy/ubuntu/studio-system.sh" || vang "studio-system.sh báo lỗi"
     if [ -f "$ADDON_DIR/deploy/ubuntu/addon-system.sh" ]; then
       sudo -H -u "$SVC_USER" env XDG_RUNTIME_DIR="/run/user/$(id -u "$SVC_USER")" PATH="$uh/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-        bash -c 'cd "$1" && bash deploy/ubuntu/addon-system.sh --kenh "$2"' _ "$ADDON_DIR" "$KENH" || vang "addon-system.sh (phần của user bot) báo lỗi"
+        bash -c 'cd "$1" && bash deploy/ubuntu/addon-system.sh --kenh "$2"' _ "$ADDON_DIR" "$KENH" </dev/null \
+        || vang "addon-system.sh (phần của user bot) báo lỗi"
+      # G144 B2: </dev/null — phần của user bot không bao giờ hỏi gì ở terminal (gmktec 21/11: sudo-rs "sudo -v" trên pty riêng bị dừng
+      # SIGTTIN, câu hỏi mật khẩu vào /dev/null → lệnh cài treo vô hạn). Phần hệ thống đã làm bằng root ở trên.
     fi
   fi
   # Sổ bản cài cho trợ lý máy / bộ cập nhật.
@@ -499,8 +551,8 @@ cai_bot() {
 }
 
 # ============================================================================================================
-# Chặng 8: tường lửa — tự nhận cổng SSH (sshd -T + phiên đang nối), mở trước rồi mới bật; hẹn giờ tự tắt 10 phút, trang
-# thiết lập mở được = mạng còn vào được → hẹn giờ huỷ (không cần cửa sổ SSH thứ hai).
+# Chặng 8: tường lửa — tự nhận cổng SSH (sshd -T + phiên đang nối), giữ luật sẵn có, chỉ thêm luật thiếu rồi mới bật; hẹn giờ 10 phút
+# hoàn lại các cổng của bot vừa mở (KHÔNG tắt ufw), trang thiết lập mở được → hẹn giờ huỷ (G144 B4–B6).
 # ============================================================================================================
 co_tailscale() { ip link show tailscale0 >/dev/null 2>&1 || command -v tailscale >/dev/null 2>&1; }
 # lan_cong <sổ bản cài> <cổng>: lựa chọn chủ đổi ở Bảo trì (dashboard-lan.conf) thắng; không có → sổ bản cài; máy cũ → 1.
@@ -510,39 +562,153 @@ lan_cong() {
   [ -n "$v" ] || v="$(sed -n 's/^DASHBOARD_LAN=\([01]\)$/\1/p' "$1" | tail -n 1)"
   printf '%s' "${v:-1}"
 }
+# G144 B4: luật ufw SSH sẵn có cho cổng $1 (đọc `ufw show added`, đọc được cả khi ufw đang tắt): "all" (mọi mạng, kể cả `limit` và hồ sơ
+# OpenSSH), hoặc danh sách chỗ được phép: "ts" (tailscale0), địa chỉ / dải IP của "from", "card" (card mạng khác); rỗng = không có luật.
+luat_ssh() {
+  local p="$1" dong kq="" tok
+  while IFS= read -r dong; do
+    case "$dong" in "ufw allow "*|"ufw limit "*) ;; *) continue ;; esac
+    dong="$(printf '%s' "$dong" | sed -E "s/ comment '[^']*'\$//; s/ comment \"[^\"]*\"\$//")"
+    if ! grep -Eq "(^| )(${p}(/tcp)?|port ${p})( |$)" <<< "$dong"; then
+      { [ "$p" = 22 ] && grep -Eq " (OpenSSH|ssh)( |$)" <<< "$dong"; } || continue   # hồ sơ ứng dụng của sshd
+    fi
+    if grep -q ' in on tailscale0' <<< "$dong"; then tok=ts
+    elif grep -Eq ' from [^ ]+' <<< "$dong"; then
+      tok="$(printf '%s\n' "$dong" | sed -E 's/.* from ([^ ]+).*/\1/')"
+      [ "$tok" = any ] && tok=all
+    elif grep -q ' in on ' <<< "$dong"; then tok=card
+    else tok=all; fi
+    kq="$kq $tok"
+  done < <(ufw show added 2>/dev/null)
+  case " $kq " in *" all "*) printf all ;; *) printf '%s' "${kq# }" ;; esac
+}
+ip4so() { local IFS=.; set -- $1; [ $# = 4 ] || return 1; local x; for x in "$@"; do [[ "$x" =~ ^[0-9]{1,3}$ ]] && [ "$x" -le 255 ] || return 1; done
+  echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 )); }
+# Chỗ được phép $2 (một mục của luat_ssh) có phủ địa chỉ người nối $1 không.
+phu_ssh() {
+  local peer="$1" t="$2" n b m
+  case "$t" in
+    ts) grep -Eq '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' <<< "$peer" ;;
+    card) return 1 ;;   # luật theo card mạng khác: không biết phiên có qua card đó → coi như KHÔNG phủ (mở thêm, không mất đường vào)
+    */*) n="$(ip4so "$peer")" && b="$(ip4so "${t%/*}")" && m="${t#*/}" && [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -le 32 ] || return 1
+         [ "$m" = 0 ] || [ $(( (n ^ b) >> (32 - m) )) = 0 ] ;;
+    *) [ "$peer" = "$t" ] ;;
+  esac
+}
+# G144 B4: có phiên SSH đang nối tới cổng $1 mà KHÔNG chỗ được phép nào trong $2 (luat_ssh) phủ không. Không có phiên: không (giữ luật).
+ssh_khong_phu() {
+  local p="$1" cho="$2" peer t ok
+  while read -r peer; do
+    peer="${peer%:*}"; peer="${peer#[}"; peer="${peer%]}"; peer="${peer#::ffff:}"
+    ok=1
+    for t in $cho; do phu_ssh "$peer" "$t" && { ok=0; break; }; done
+    [ "$ok" = 0 ] || return 0
+  done < <(ss -tnH state established "( sport = :$p )" 2>/dev/null | awk '{print $NF}')
+  return 1
+}
+# Luật y hệt (bỏ ghi chú) đã có trong `ufw show added`? (ufw bỏ qua luật trùng mà vẫn trả mã 0.)
+co_luat() {
+  local x="ufw $*" d
+  while IFS= read -r d; do
+    d="$(printf '%s' "$d" | sed -E "s/ comment '[^']*'\$//; s/ comment \"[^\"]*\"\$//")"
+    [ "$d" = "$x" ] && return 0
+  done < <(ufw show added 2>/dev/null)
+  return 1
+}
+# them_luat <ghi chú: ssh | bot> <tham số ufw…>: thêm luật VÀ ghi vào danh sách của lượt cài này (hẹn giờ chỉ hoàn lại luật trong đó).
+# G144 (rà độc lập): luật ĐÃ CÓ từ trước (bản cài đang chạy, chủ tự đặt) KHÔNG ghi vào danh sách — hẹn giờ không bao giờ gỡ luật cũ.
+them_luat() {
+  local loai="$1" a ghi=() bo=0; shift
+  for a in "$@"; do   # "ufw delete" nhận luật không kèm ghi chú: bỏ "comment <chữ>" khi ghi danh sách
+    if [ "$bo" = 1 ]; then bo=0; continue; fi
+    if [ "$a" = comment ]; then bo=1; continue; fi
+    ghi+=("$a")
+  done
+  co_luat "${ghi[@]}" && return 0
+  ufw "$@" >/dev/null || return 1
+  printf '%s %s\n' "$loai" "${ghi[*]}" >> "$ETC/ufw-them.list"
+}
+# G144 B6: gỡ luật CŨ của bot mở cổng trang router $1 cho mọi mạng / một dải (bản ≤ 3.12.0, ghi chú "jeistu"); luật của chủ giữ nguyên.
+go_router_cu() {
+  local p="$1" d g=0
+  while IFS= read -r d; do
+    case "$d" in *"comment 'jeistu'"*) ;; *) continue ;; esac
+    d="$(printf '%s' "$d" | sed -E "s/ comment '[^']*'\$//")"
+    grep -Eq "(^| )(${p}/tcp|port ${p})( |$)" <<< "$d" || continue
+    # shellcheck disable=SC2086
+    ufw delete ${d#ufw } >/dev/null 2>&1 && g=1
+  done < <(ufw show added 2>/dev/null)
+  [ "$g" = 0 ] || vang "đã gỡ luật cũ mở cổng trang router $p ra ngoài Tailscale"
+}
 tuong_lua() {
   buoc "Tường lửa"
-  local ports p from=""
+  local ports p from="" co
   ports="$( { sshd -T 2>/dev/null | awk '$1=="port"{print $2}'; ss -tnpH state established 2>/dev/null | awk '/sshd/ {split($3,a,":"); print a[length(a)]}'; } | sort -un)"
   [ -n "$ports" ] || ports=22
   [ -r "$ETC/ufw-from" ] && from="$(tr -d ' \n' < "$ETC/ufw-from")"
-  # Chỉ đặt lại tường lửa lần đầu (ufw đang tắt); máy đang bật ufw thì GIỮ luật của quản trị, chỉ thêm luật của bot.
+  : > "$ETC/ufw-them.list"
+  # G144 B4: KHÔNG bao giờ "ufw --force reset" (trước đây: máy có ufw đang tắt bị xoá luật SSH chỉ-qua-Tailscale của chủ và mở 22 mọi
+  # mạng, gmktec 21/11). Máy đang tắt ufw: chỉ đặt mặc định chặn vào / cho ra; luật sẵn có GIỮ NGUYÊN.
   if ! ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-    ufw --force reset >/dev/null 2>&1 || true
     ufw default deny incoming >/dev/null; ufw default allow outgoing >/dev/null
   fi
-  for p in $ports; do ufw allow "$p/tcp" comment "SSH" >/dev/null; done
+  local ssh_chu=""
+  for p in $ports; do
+    co="$(luat_ssh "$p")"
+    if [ "$co" = all ]; then ssh_chu="${ssh_chu:+$ssh_chu, }$p (luật sẵn có)"; continue; fi
+    if [ -n "$co" ] && ! ssh_khong_phu "$p" "$co"; then ssh_chu="${ssh_chu:+$ssh_chu, }$p (giữ luật sẵn có)"; continue; fi
+    # Chưa có luật nào cho SSH (mặc định như trước: mở SSH), hoặc luật sẵn có không phủ đường đang vào → thêm, không mất đường vào.
+    them_luat ssh allow "$p/tcp" comment "SSH"
+    if [ -n "$co" ]; then vang "phiên SSH đang vào không nằm trong luật SSH sẵn có (Tailscale / địa chỉ được phép): mở thêm SSH $p cho mọi mạng để không mất đường vào (luật cũ giữ nguyên)"; fi
+    ssh_chu="${ssh_chu:+$ssh_chu, }$p"
+  done
   # Cổng lấy từ sổ bản cài của ROOT (ban-cai.d, ghi lúc cài), không từ .env của user bot; kiểm dạng số + khoảng.
   local f k dash="" rt=""
   for f in "$ETC"/ban-cai.d/*.env; do
     [ -f "$f" ] || continue
     while IFS='=' read -r k p; do
       [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] && [ "$p" != 20128 ] || continue
+      # G144 B6: trang router chỉ nghe Tailscale + máy này → chỉ mở trên tailscale0 (như dashboard); máy chưa có Tailscale: không mở.
+      if [ "$k" = ROUTER_FORWARD_PORT ]; then
+        go_router_cu "$p"
+        if co_tailscale; then them_luat bot allow in on tailscale0 to any port "$p" proto tcp comment "jeistu tailscale"; rt="${rt:+$rt, }$p (chỉ Tailscale)"; fi
+        continue
+      fi
       # G133 mục 3: cổng dashboard chỉ qua Tailscale (sổ bản cài DASHBOARD_LAN=0, chủ đổi ở Bảo trì → dashboard-lan.conf): chỉ tailscale0.
-      # Máy CHƯA có Tailscale: dashboard vẫn nghe như cũ (nghe-dashboard.js) → mở như cũ, không thì không vào được trang thiết lập và
-      # hẹn giờ tự tắt ufw (rà độc lập G133). Cài Tailscale sau: chủ bấm "Chỉ mở qua Tailscale" ở Bảo trì để đóng cổng LAN.
-      if [ "$k" = DASHBOARD_PORT ] && [ "$(lan_cong "$f" "$p")" = 0 ] && co_tailscale; then
-        ufw allow in on tailscale0 to any port "$p" proto tcp comment "jeistu tailscale" >/dev/null
+      # Máy CHƯA có Tailscale: dashboard vẫn nghe như cũ (nghe-dashboard.js) → mở như cũ, không thì không vào được trang thiết lập.
+      if [ "$(lan_cong "$f" "$p")" = 0 ] && co_tailscale; then
+        them_luat bot allow in on tailscale0 to any port "$p" proto tcp comment "jeistu tailscale"
         dash="${dash:+$dash, }$p (chỉ Tailscale)"; continue
       fi
-      if [ -n "$from" ]; then ufw allow from "$from" to any port "$p" proto tcp comment "jeistu" >/dev/null; else ufw allow "$p/tcp" comment "jeistu" >/dev/null; fi
-      # G131 A7: câu báo liệt kê ĐỦ cổng đã mở (trước đây chỉ "SSH 22, dashboard" dù có mở cổng trang router).
-      case "$k" in DASHBOARD_PORT) dash="${dash:+$dash, }$p" ;; ROUTER_FORWARD_PORT) rt="${rt:+$rt, }$p" ;; esac
+      if [ -n "$from" ]; then them_luat bot allow from "$from" to any port "$p" proto tcp comment "jeistu"; else them_luat bot allow "$p/tcp" comment "jeistu"; fi
+      dash="${dash:+$dash, }$p"
     done < <(sed -n -E 's/^(DASHBOARD_PORT|ROUTER_FORWARD_PORT)=([0-9]{4,5})$/\1=\2/p' "$f")
   done
   ufw --force enable >/dev/null
-  systemd-run --quiet --unit jeistu-ufw-hen-gio --on-active=10min /usr/sbin/ufw --force disable 2>/dev/null || true
-  xanh "ufw bật: SSH $(echo $ports | tr ' ' ', ')${dash:+, dashboard $dash}${rt:+, trang router $rt (chỉ nghe Tailscale + máy này)}; tự TẮT sau 10 phút nếu chưa mở trang thiết lập (phòng khoá ngoài)"
+  # G144 B5: hẹn giờ KHÔNG còn tắt ufw (gmktec 21/11: trợ lý máy hỏng / chủ mở trang trễ → máy không tường lửa từ 12:07). Hết 10 phút mà
+  # trang thiết lập chưa nối được trợ lý máy: chỉ HOÀN LẠI các luật của bot mà lượt cài này vừa thêm (ufw-them.list, trừ luật SSH —
+  # không bao giờ bỏ đường vào); tường lửa vẫn bật, luật cũ của chủ giữ nguyên. Huỷ được bằng tay khi trợ lý máy hỏng.
+  install -m 700 /dev/stdin "$ETC/ufw-hoan-lai.sh" <<'HOAN'
+#!/bin/bash
+# G144 B5: hoàn lại các luật ufw (trừ SSH) mà lượt cài vừa thêm; không tắt ufw.
+set -u
+L="${1:-/etc/jeistu/ufw-them.list}"
+[ -r "$L" ] || exit 0
+while read -r loai spec; do
+  [ "$loai" = ssh ] && continue
+  [ -n "$spec" ] || continue
+  # shellcheck disable=SC2086
+  ufw delete $spec >/dev/null 2>&1 || true
+done < "$L"
+logger -t jeistu-cai "hẹn giờ 10 phút: đã hoàn lại luật ufw của lượt cài (trừ SSH); ufw vẫn bật" 2>/dev/null || true
+HOAN
+  systemctl stop jeistu-ufw-hen-gio.timer >/dev/null 2>&1 || true
+  xanh "ufw bật: SSH ${ssh_chu:-không đổi}${dash:+, dashboard $dash}${rt:+, trang router $rt}"
+  if grep -qv '^ssh ' "$ETC/ufw-them.list" 2>/dev/null; then
+    systemd-run --quiet --unit jeistu-ufw-hen-gio --on-active=10min /bin/bash "$ETC/ufw-hoan-lai.sh" "$ETC/ufw-them.list" 2>/dev/null || true
+    echo "  Nếu 10 phút nữa chưa mở trang thiết lập: bộ cài HOÀN LẠI các cổng của bot vừa mở (tường lửa VẪN BẬT, SSH giữ nguyên)."
+    echo "  Huỷ hẹn giờ này (kể cả khi trang thiết lập báo chưa nối được trợ lý máy):  sudo systemctl stop jeistu-ufw-hen-gio.timer"
+  fi
 }
 
 # ============================================================================================================
