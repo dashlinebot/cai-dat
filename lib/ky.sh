@@ -206,6 +206,33 @@ ky_keo() {
   fi
 }
 
+# G175: ky_ten_chuan <ref đã kiểm (ky_keo)> <tên gốc repo:thẻ@sha256:<64 hex>> : đặt thêm tên gốc của nhà phát hành cho image đã kiểm
+# chữ ký (cùng digest, KHÔNG đổi nội dung, không gọi mạng) để dịch vụ ghim theo tên gốc (Metabase: dashboard/lib/metabase.js) thấy image
+# có sẵn. Cách làm như scripts/anh-tai-cho.sh: docker save --platform linux/amd64 → index.json một mục, tên `io.containerd.image.name`
+# → docker load → kiểm ID theo tên mới = digest. Chỉ kho image containerd giữ được tên theo digest: kho cổ điển → KY_LY_DO=kho_co_dien.
+ky_ten_chuan() {
+  local ref="$1" ten="$2" hex d dau full rc=1
+  KY_LY_DO=""
+  hex="${ref##*@sha256:}"
+  [[ "$ten" =~ ^[a-z0-9._/-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]] && [ "${ten##*@sha256:}" = "$hex" ] \
+    || { KY_LY_DO=chu_ky; ky_loi "tên gốc $ten không cùng digest với $ref"; return 1; }
+  if [ "$(docker image inspect --format '{{.Id}}' "$ten" 2>/dev/null)" = "sha256:$hex" ]; then return 0; fi
+  case "$(docker info --format '{{json .DriverStatus}}' 2>/dev/null)" in *containerd.snapshotter*) ;; *)
+    KY_LY_DO=kho_co_dien; ky_loi "Docker của máy dùng kho image cổ điển: không đặt được tên theo digest cho $ten"; return 1 ;; esac
+  dau="${ten%%/*}"
+  case "$ten" in */*) case "$dau" in *.*|*:*|localhost) full="$ten" ;; *) full="docker.io/$ten" ;; esac ;; *) full="docker.io/library/$ten" ;; esac
+  # Tạm ở thư mục trạng thái của bộ cài (đĩa của máy, không /tmp có thể là tmpfs nhỏ): bản lưu image + giải nén ≈ 3 lần cỡ image.
+  d="$(mktemp -d "${JEISTU_STATE_DIR:-/var/lib/jeistu}/ten-chuan.XXXXXX" 2>/dev/null || mktemp -d)"
+  if docker save --platform linux/amd64 -o "$d/a.tar" "$(ky_anh_chay "$ref")" 2>/dev/null && mkdir -p "$d/x" && tar -xf "$d/a.tar" -C "$d/x" \
+    && jq -c --arg dg "sha256:$hex" --arg n "$full" '.manifests |= ([.[] | select(.digest == $dg)][0:1] | map(.annotations = ((.annotations // {}) + {"io.containerd.image.name": $n})))
+       | if (.manifests | length) == 1 then . else error("thiếu manifest") end' "$d/x/index.json" > "$d/i.json" 2>/dev/null \
+    && mv -f "$d/i.json" "$d/x/index.json" && (cd "$d/x" && tar -cf "$d/b.tar" .) && docker load -q -i "$d/b.tar" >/dev/null 2>&1 \
+    && [ "$(docker image inspect --format '{{.Id}}' "$ten" 2>/dev/null)" = "sha256:$hex" ]; then rc=0
+  else KY_LY_DO=ten_chuan; ky_loi "không đặt được tên $ten cho image đã kiểm $ref"; fi
+  rm -rf "$d"
+  return "$rc"
+}
+
 # ky_dang_nhap <tệp token> : đăng nhập kho image bằng token đọc (classic read:packages), token qua stdin.
 ky_dang_nhap() {
   local tf="$1" kho host
